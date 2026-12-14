@@ -95,6 +95,8 @@ class PlutoSession:
         self.refresh_at = 0
         self.booted_at = 0
         self.boot_count = 0
+        self._boot_lock = threading.RLock()
+        self._last_forced = 0.0
 
     def _load_client_id(self):
         path = os.path.join(self.state_dir, "state.json")
@@ -139,6 +141,18 @@ class PlutoSession:
                  self.boot_count, claims.get("activeRegion", "?"), (self.refresh_at - time.time()) / 3600)
 
     def ensure(self, force=False):
+        with self._boot_lock:
+            # many parallel requests can fail at once when Pluto throttles a burst; one new session is
+            # enough, so a forced refresh is skipped if a new session was started in the last 5 minutes
+            if force and self.token and time.time() - self._last_forced < 300:
+                LOG.debug("Skipping forced session refresh (one was done %.0f s ago)", time.time() - self._last_forced)
+                force = False
+            if force:
+                self._last_forced = time.time()
+            self._ensure_locked(force)
+        return self
+
+    def _ensure_locked(self, force):
         if force or not self.token or time.time() >= self.refresh_at:
             if force:
                 LOG.warning("Forcing a new Pluto session")
@@ -148,7 +162,6 @@ class PlutoSession:
                 with open(os.path.join(self.state_dir, "state.json"), "w", encoding="utf-8") as f:
                     json.dump({"clientID": self.client_id}, f)
             self.boot()
-        return self
 
     def api_get(self, url_path, base_key="channels"):
         self.ensure()
@@ -386,6 +399,7 @@ class Resolver:
         self.verified = {}          # id -> time of last good check
         self.failures = {}          # id -> {"count", "last", "why"}
         self.lock = threading.Lock()
+        self.probe_slots = threading.BoundedSemaphore(3)   # never hammer Pluto with more than 3 checks at once
 
     def load_channels(self, force=False):
         with self.lock:
@@ -426,11 +440,13 @@ class Resolver:
                 ch = self.channels.get(cid, ch)
             try:
                 url = self.session.stream_url(ch)
-                ok, why = probe_stream(url)
+                with self.probe_slots:
+                    ok, why = probe_stream(url)
             except Exception as e:
                 ok, why = False, str(e)
             if ok:
                 break
+            time.sleep(2 * (attempt + 1))        # Pluto throttles bursts: wait a bit before trying again
             LOG.warning("%s (%s): %s - attempt %d", ch["name"], cid, why, attempt + 1)
         if not ok:
             self._fail(cid, why)
