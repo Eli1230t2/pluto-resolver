@@ -22,6 +22,7 @@ import json
 import logging
 import logging.handlers
 import os
+import queue
 import socketserver
 import sys
 import threading
@@ -400,6 +401,9 @@ class Resolver:
         self.failures = {}          # id -> {"count", "last", "why"}
         self.lock = threading.Lock()
         self.probe_slots = threading.BoundedSemaphore(3)   # never hammer Pluto with more than 3 checks at once
+        self.pending = set()                                # channels waiting for a background check
+        self.queue = queue.Queue()
+        threading.Thread(target=self._background_checker, daemon=True).start()
 
     def load_channels(self, force=False):
         with self.lock:
@@ -429,7 +433,13 @@ class Resolver:
         if ch is None:
             self._fail(cid, "not in Pluto's channel list any more")
             return 404, "Channel %s is not in Pluto's channel list" % cid
-        if time.time() - self.verified.get(cid, 0) < 120:
+        # Fast path: answer at once (players and checkers give up after ~10 s), and verify the channel
+        # in the background. Only a channel that recently failed gets the slow check-and-heal path.
+        recently_bad = cid in self.failures and time.time() - self._ts(self.failures[cid]) < 600
+        if not recently_bad:
+            if time.time() - self.verified.get(cid, 0) > 600 and cid not in self.pending:
+                self.pending.add(cid)
+                self.queue.put(cid)
             return 302, self.session.stream_url(ch)
         ok, why = False, ""
         for attempt in range(3):
@@ -456,6 +466,44 @@ class Resolver:
             LOG.info("%s (%s): working again", ch["name"], cid)
             self.failures.pop(cid, None)
         return 302, url
+
+    @staticmethod
+    def _ts(f):
+        try:
+            return datetime.fromisoformat(f["last"]).timestamp()
+        except Exception:
+            return 0
+
+    def _background_checker(self):
+        """Quietly test channels that were handed out, one at a time, so the status page stays honest."""
+        while True:
+            cid = self.queue.get()
+            try:
+                ch = self.channels.get(cid)
+                if ch is None:
+                    continue
+                ok, why = False, ""
+                for attempt in range(3):
+                    try:
+                        ok, why = probe_stream(self.session.stream_url(ch), tries=1)
+                    except Exception as e:
+                        ok, why = False, str(e)
+                    if ok:
+                        break
+                    time.sleep(3)
+                if ok:
+                    self.verified[cid] = time.time()
+                    if cid in self.failures:
+                        LOG.info("%s (%s): working again", ch["name"], cid)
+                        self.failures.pop(cid, None)
+                else:
+                    LOG.warning("%s (%s): %s (background check)", ch["name"], cid, why)
+                    self._fail(cid, why)
+            except Exception as e:
+                LOG.debug("background check error: %s", e)
+            finally:
+                self.pending.discard(cid)
+                time.sleep(0.7)        # gentle on Pluto: about one check a second
 
     def _fail(self, cid, why):
         f = self.failures.setdefault(cid, {"count": 0})
