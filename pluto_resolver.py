@@ -571,6 +571,7 @@ def make_handler(resolver):
 class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 1024      # Python's default is 5; a checker opening hundreds of links at once overflowed it on Windows
 
 
 def cmd_serve(args):
