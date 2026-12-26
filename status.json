@@ -1,0 +1,14 @@
+{
+ "checked_at": "2026-12-26T10:06:06.475153+00:00",
+ "total": 468,
+ "working": 467,
+ "failed": [
+  {
+   "id": "649b6898f2ec0000081a9460",
+   "name": "DAZN Ringside",
+   "number": 2864,
+   "ok": false,
+   "why": "master playlist answered 403"
+  }
+ ]
+}
